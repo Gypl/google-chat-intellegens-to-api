@@ -1,12 +1,28 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
-import { chromium } from 'playwright';
-import { config, DEFAULT_API_KEY, resolveApiKey } from '../src/config.js';
+import { chromium } from 'patchright';
+import {
+  config,
+  DEFAULT_API_KEY,
+  DEFAULT_LOCALE,
+  DEFAULT_TIMEZONE_ID,
+  resolveApiKey,
+  resolveGeoProfile,
+  resolveProxyConfig
+} from '../src/config.js';
 import { BrowserWorkerError, GithubImportError } from '../src/errors.js';
 import { buildServer, DEFAULT_MODEL, DEFAULT_THINKING_LEVEL, verifyBearerToken } from '../src/server.js';
-import { requestDispatcher } from '../src/queue.js';
-import { browserWorker, GeminiBrowserWorker, getModelRegex, getThinkingLevelRegex } from '../src/browser.js';
+import { calculateReadingDelayMs, countResponseWords, RequestDispatcher, requestDispatcher } from '../src/queue.js';
+import {
+  applyAntiDetectPatches,
+  browserWorker,
+  GeminiBrowserWorker,
+  getModelRegex,
+  getThinkingLevelRegex,
+  randomBetween
+} from '../src/browser.js';
 import {
   cleanCodeText,
   extractCodeBlocksFromMarkdown,
@@ -286,8 +302,9 @@ async function runTests() {
   });
   console.log('✓ Test 10: Parser unit helpers (cleanCodeText, normalizeLanguageLabel, markdown fallback) verified');
 
-  // Test 11 & 12: Real Playwright Chromium DOM & Copy-button clipboard extraction tests
+  // Test 11 & 12: Real Patchright Chrome DOM & Copy-button clipboard extraction tests
   const browser = await chromium.launch({
+    channel: config.browserChannel,
     headless: true,
     args: config.chromiumArgs
   });
@@ -651,6 +668,8 @@ const pattern = '$$ and $&';</code></pre>
 
   requestDispatcher.enqueue = originalEnqueue;
   const originalSendMessage = browserWorker.sendMessage;
+  const originalQueueSleep = requestDispatcher.sleep;
+  requestDispatcher.sleep = async () => { };
   let sendAttempt = 0;
   browserWorker.sendMessage = async (_prompt, _action, _chatId, opts) => {
     sendAttempt++;
@@ -693,12 +712,25 @@ const pattern = '$$ and $&';</code></pre>
     assert.equal(sendAttempt, 2);
   } finally {
     browserWorker.sendMessage = originalSendMessage;
+    requestDispatcher.sleep = originalQueueSleep;
   }
   console.log('✓ Test 15: GithubImportError (422) formatting and queue resilience verified');
 
-  // Test 16: Real Playwright end-to-end GitHub repo attachment inside sendMessage (success, error, timeout, missing menu)
-  const ghBrowser = await chromium.launch({ headless: true, args: config.chromiumArgs });
+  // Test 16: Real Patchright end-to-end GitHub repo attachment inside sendMessage (success, error, timeout, missing menu)
+  const ghBrowser = await chromium.launch({
+    channel: config.browserChannel,
+    headless: true,
+    args: config.chromiumArgs
+  });
   const originalGhTimeout = config.githubImportTimeoutMs;
+  const originalPauseMin = config.humanPauseMinMs;
+  const originalPauseMax = config.humanPauseMaxMs;
+  const originalTypeMin = config.typingDelayMinMs;
+  const originalTypeMax = config.typingDelayMaxMs;
+  config.humanPauseMinMs = 0;
+  config.humanPauseMaxMs = 0;
+  config.typingDelayMinMs = 5;
+  config.typingDelayMaxMs = 15;
   try {
     const context = await ghBrowser.newContext();
     const page = await context.newPage();
@@ -744,13 +776,19 @@ const pattern = '$$ and $&';</code></pre>
           <div id="responses"></div>
           <button id="stop-btn" aria-label="Stop generating" style="display:none;">Stop</button>
           <script>
-            window.__events = [];
+            const events = [];
+            const syncEvents = () => {
+              document.body.dataset.events = JSON.stringify(events);
+            };
+            syncEvents();
             document.getElementById('attach-btn').addEventListener('click', () => {
-              window.__events.push('attach_clicked');
+              events.push('attach_clicked');
+              syncEvents();
               document.getElementById('menu').style.display = 'block';
             });
             document.getElementById('gh-item').addEventListener('click', () => {
-              window.__events.push('github_clicked');
+              events.push('github_clicked');
+              syncEvents();
               document.getElementById('menu').style.display = 'none';
               document.getElementById('gh-modal').style.display = 'block';
             });
@@ -759,7 +797,8 @@ const pattern = '$$ and $&';</code></pre>
             });
             document.getElementById('gh-import-btn').addEventListener('click', () => {
               const val = document.getElementById('gh-url-input').value.trim();
-              window.__events.push('import_clicked:' + val);
+              events.push('import_clicked:' + val);
+              syncEvents();
               if (val.includes('private/repo')) {
                 const err = document.getElementById('modal-err');
                 err.textContent = 'Repository not found or is private';
@@ -767,7 +806,7 @@ const pattern = '$$ and $&';</code></pre>
                 return;
               }
               if (val.includes('hang/repo')) {
-                return; // Modal closes? Or spinner hangs without chip
+                return;
               }
               document.getElementById('gh-modal').style.display = 'none';
               document.getElementById('spinner').style.display = 'block';
@@ -777,13 +816,15 @@ const pattern = '$$ and $&';</code></pre>
                 chip.className = 'attachment-chip';
                 chip.textContent = 'expressjs/express';
                 document.getElementById('chips').appendChild(chip);
-                window.__events.push('chip_rendered');
+                events.push('chip_rendered');
+                syncEvents();
               }, 120);
             });
             document.getElementById('send-btn').addEventListener('click', () => {
               const promptTxt = document.querySelector('[role="textbox"]').innerText.trim();
               const hasChip = document.getElementById('chips').textContent.includes('expressjs/express');
-              window.__events.push('send_clicked:' + promptTxt + ':chip=' + hasChip);
+              events.push('send_clicked:' + promptTxt + ':chip=' + hasChip);
+              syncEvents();
               document.getElementById('stop-btn').style.display = 'inline-block';
               setTimeout(() => {
                 const mr = document.createElement('model-response');
@@ -803,7 +844,7 @@ const pattern = '$$ and $&';</code></pre>
       githubRepo: 'https://github.com/expressjs/express'
     });
     assert.equal(ghAnswer.content, 'Analyzed controllers.');
-    const events = await page.evaluate(() => window.__events);
+    const events = JSON.parse(await page.evaluate(() => document.body.dataset.events || '[]'));
     assert.equal(callOrder[0], 'selectModel');
     assert.deepEqual(events, [
       'attach_clicked',
@@ -840,7 +881,194 @@ const pattern = '$$ and $&';</code></pre>
     console.log('✓ Test 16: Playwright GitHub attachment flow (ordering, chip wait, error/timeout/missing-menu) verified');
   } finally {
     config.githubImportTimeoutMs = originalGhTimeout;
+    config.humanPauseMinMs = originalPauseMin;
+    config.humanPauseMaxMs = originalPauseMax;
+    config.typingDelayMinMs = originalTypeMin;
+    config.typingDelayMaxMs = originalTypeMax;
     await ghBrowser.close().catch(() => { });
+  }
+
+  // Test 17: Humanized reading delay calculation & RequestDispatcher queue pauses
+  assert.equal(countResponseWords(null), 0);
+  assert.equal(countResponseWords('one two   three\nfour'), 4);
+  assert.equal(countResponseWords({ content: 'hello world' }), 2);
+
+  assert.equal(calculateReadingDelayMs(null, () => 0), 2000);
+  assert.equal(calculateReadingDelayMs(null, () => 0.9999), 5000);
+  assert.equal(calculateReadingDelayMs({ content: 'one two three four' }, () => 0), 2000 + 4 * 250);
+  assert.equal(calculateReadingDelayMs({ content: 'one two three four' }, () => 0.5), 2000 + 4 * 250 + 1500);
+
+  const testDispatcher = new RequestDispatcher();
+  const recordedDelays = [];
+  testDispatcher.sleep = async (ms) => {
+    recordedDelays.push(ms);
+  };
+  const origWorkerSend = browserWorker.sendMessage;
+  let respCounter = 0;
+  browserWorker.sendMessage = async () => {
+    respCounter++;
+    return respCounter === 1 ? { content: 'alpha beta gamma delta', code_blocks: [] } : { content: 'done', code_blocks: [] };
+  };
+  try {
+    await testDispatcher.enqueue({ prompt: 'first' });
+    await testDispatcher.enqueue({ prompt: 'second' });
+  } finally {
+    browserWorker.sendMessage = origWorkerSend;
+  }
+  assert.equal(recordedDelays.length, 2);
+  assert.ok(recordedDelays[0] >= 2000 && recordedDelays[0] <= 5000, `First delay out of range: ${recordedDelays[0]}`);
+  assert.ok(recordedDelays[1] >= 3000 && recordedDelays[1] <= 6000, `Second delay out of range: ${recordedDelays[1]}`);
+  console.log('✓ Test 17: Humanized reading delay formula and queue integration verified');
+
+  // Test 18: Anti-detect launch config, context defaults, and proxy geo-synchronization
+  assert.equal(config.headless, false, 'Default headless mode must be false (headed Chrome)');
+  assert.equal(config.browserChannel, 'chrome');
+  assert.equal(config.browserLaunchOptions.channel, 'chrome');
+  assert.equal(config.browserLaunchOptions.headless, false);
+  assert.equal(config.locale, DEFAULT_LOCALE);
+  assert.equal(config.timezoneId, DEFAULT_TIMEZONE_ID);
+  assert.ok(!config.chromiumArgs.some((arg) => arg.includes('AcceptCHFrame')), 'AcceptCHFrame must not be disabled');
+
+  assert.deepEqual(resolveGeoProfile({}), { locale: 'en-US', timezoneId: 'America/New_York', countryCode: null });
+  assert.deepEqual(resolveGeoProfile({ PROXY_COUNTRY: 'de' }), {
+    locale: 'de-DE',
+    timezoneId: 'Europe/Berlin',
+    countryCode: 'DE'
+  });
+  assert.deepEqual(
+    resolveGeoProfile({ PROXY_SERVER: 'http://proxy:8080', PROXY_USERNAME: 'user-country-jp-session-1' }),
+    { locale: 'ja-JP', timezoneId: 'Asia/Tokyo', countryCode: 'JP' }
+  );
+  assert.deepEqual(resolveProxyConfig({ PROXY_SERVER: 'http://127.0.0.1:8888', PROXY_USERNAME: 'u', PROXY_PASSWORD: 'p' }), {
+    server: 'http://127.0.0.1:8888',
+    username: 'u',
+    password: 'p'
+  });
+  console.log('✓ Test 18: Headed Chrome launch config, Client Hints flags, and proxy geo-sync verified');
+
+  // Test 19: Patchright anti-detect initScript, Bezier ghost-cursor mousemove, mouse.wheel scroll, & 40-120ms typing
+  const adBrowser = await chromium.launch({
+    channel: config.browserChannel,
+    headless: true,
+    args: config.chromiumArgs
+  });
+  try {
+    const adContext = await adBrowser.newContext({
+      viewport: { width: 1280, height: 800 },
+      userAgent: config.userAgent,
+      locale: config.locale,
+      timezoneId: config.timezoneId
+    });
+    await adContext.addInitScript(applyAntiDetectPatches);
+    const adPage = await adContext.newPage();
+
+    await adPage.setContent(`
+      <!doctype html>
+      <html>
+        <body style="height: 2400px; margin: 0;">
+          <div style="height: 1200px;">Spacer</div>
+          <div id="composer">
+            <div contenteditable="true" role="textbox" id="box" style="width: 300px; height: 60px; border: 1px solid #ccc;"></div>
+            <button id="target-btn" style="width: 120px; height: 40px;">Submit</button>
+          </div>
+          <script>
+            const metrics = { moves: 0, wheels: 0, keyIntervals: [], clicked: false };
+            const syncMetrics = () => {
+              document.body.dataset.metrics = JSON.stringify(metrics);
+            };
+            let lastKeyAt = null;
+            document.addEventListener('mousemove', () => {
+              metrics.moves++;
+              syncMetrics();
+            });
+            document.addEventListener('wheel', () => {
+              metrics.wheels++;
+              syncMetrics();
+            });
+            const box = document.getElementById('box');
+            box.addEventListener('keydown', (e) => {
+              const now = performance.now();
+              if (lastKeyAt !== null && e.key.length === 1) {
+                metrics.keyIntervals.push(now - lastKeyAt);
+              }
+              lastKeyAt = now;
+              syncMetrics();
+            });
+            document.getElementById('target-btn').addEventListener('click', () => {
+              metrics.clicked = true;
+              syncMetrics();
+            });
+
+            // Capture main-world anti-detect state as seen by page scripts
+            const canvas = document.createElement('canvas');
+            const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+            const dbg = gl ? gl.getExtension('WEBGL_debug_renderer_info') : null;
+            document.body.dataset.telemetry = JSON.stringify({
+              webdriver: navigator.webdriver,
+              hasChromeRuntime: Boolean(window.chrome && window.chrome.runtime),
+              webglVendor: gl && dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
+              webglRenderer: gl && dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null
+            });
+            syncMetrics();
+          </script>
+        </body>
+      </html>
+    `);
+
+    // Verify anti-detect patches applied before main-world page script ran
+    const telemetryProps = JSON.parse(await adPage.evaluate(() => document.body.dataset.telemetry));
+    assert.equal(telemetryProps.webdriver, false);
+    assert.equal(telemetryProps.hasChromeRuntime, true);
+    if (telemetryProps.webglVendor) {
+      assert.equal(telemetryProps.webglVendor, 'Google Inc. (NVIDIA)');
+      assert.ok(!telemetryProps.webglRenderer.includes('SwiftShader'));
+    }
+
+    const adWorker = new GeminiBrowserWorker();
+    adWorker.browser = adBrowser;
+    adWorker.context = adContext;
+    adWorker.page = adPage;
+    adWorker.isInitialized = true;
+
+    // Verify default 40-120ms randomized typing and 500-1500ms micro-pause on real worker
+    assert.equal(config.typingDelayMinMs, 40);
+    assert.equal(config.typingDelayMaxMs, 120);
+    assert.equal(config.humanPauseMinMs, 500);
+    assert.equal(config.humanPauseMaxMs, 1500);
+
+    // Smooth wheel scroll + Bezier mouse movement + humanClick on off-screen button
+    const btnLoc = adPage.locator('#target-btn');
+    await adWorker.humanClick(btnLoc);
+    const clickMetrics = JSON.parse(await adPage.evaluate(() => document.body.dataset.metrics));
+    assert.equal(clickMetrics.clicked, true);
+    assert.ok(clickMetrics.wheels >= 1, `Expected smooth mouse.wheel events, got ${clickMetrics.wheels}`);
+    assert.ok(clickMetrics.moves >= 5, `Expected Bezier mousemove trajectory, got ${clickMetrics.moves}`);
+
+    // Humanized per-keystroke typing (40-120ms) + Shift+Enter newline handling
+    const boxLoc = adPage.locator('#box');
+    const typeStart = Date.now();
+    await adWorker.humanType(boxLoc, 'Hi\nthere!');
+    const typeElapsed = Date.now() - typeStart;
+    const typedInfo = await adPage.evaluate(() => ({
+      text: document.getElementById('box').innerText,
+      intervals: JSON.parse(document.body.dataset.metrics).keyIntervals
+    }));
+    assert.ok(typedInfo.text.includes('Hi') && typedInfo.text.includes('there!'));
+    assert.ok(typeElapsed >= 500, `Expected humanized pause + typing >= 500ms, got ${typeElapsed}ms`);
+    assert.ok(typedInfo.intervals.length >= 6);
+
+    // Static code hygiene checks on src/browser.js (no setExtraHTTPHeaders(), scrollIntoView(), locator.click(), or fetch/axios)
+    const browserCodeOnly = fs
+      .readFileSync('src/browser.js', 'utf8')
+      .replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+    assert.ok(!/setExtraHTTPHeaders\s*\(/.test(browserCodeOnly), 'setExtraHTTPHeaders() must not be called');
+    assert.ok(!/scrollIntoView\s*\(/.test(browserCodeOnly), 'scrollIntoView() must not be called');
+    assert.ok(!/\b(?:btn|option|locator|closeBtn|copyBtn|inputElement|attachmentBtn|githubOption|confirmBtn|dismissBtn|modelOption|thinkingOption|thinkingHeader)\.click\(/.test(browserCodeOnly), 'Direct locator.click() must not be used');
+    assert.ok(!/\b(axios|fetch)\s*\(/.test(browserCodeOnly), 'Node fetch/axios must not be used in browser.js');
+    assert.equal(randomBetween(40, 40), 40);
+    console.log('✓ Test 19: Patchright anti-detect, ghost-cursor Bezier, wheel scroll & 40-120ms typing verified');
+  } finally {
+    await adBrowser.close().catch(() => { });
   }
 
   await app.close();

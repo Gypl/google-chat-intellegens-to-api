@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import { chromium } from 'playwright';
+import { chromium } from 'patchright';
+import { path as ghostCursorPath } from 'ghost-cursor';
 import { config } from './config.js';
 import { SessionExpiredError, BrowserWorkerError, GithubImportError } from './errors.js';
 import {
@@ -10,6 +11,106 @@ import {
   extractResponseFromElement,
   parseGithubRepoUrl
 } from './parser.js';
+
+/**
+ * Returns a random integer in [min, max] inclusive.
+ */
+export function randomBetween(min, max) {
+  const lo = Math.ceil(min);
+  const hi = Math.floor(max);
+  if (hi <= lo) return lo;
+  return Math.floor(Math.random() * (hi - lo + 1)) + lo;
+}
+
+/**
+ * Self-contained browser-context anti-detect patches executed before creating pages.
+ * Hides navigator.webdriver, normalizes window.chrome, and spoofs WebGL GPU strings.
+ */
+export function applyAntiDetectPatches() {
+  try {
+    const navProto = Object.getPrototypeOf(navigator);
+    if ('webdriver' in navigator || 'webdriver' in navProto) {
+      Object.defineProperty(navProto, 'webdriver', {
+        get: () => false,
+        configurable: true
+      });
+    }
+  } catch {
+    // Ignore if already locked non-configurable by engine patch
+  }
+
+  if (!window.chrome) {
+    Object.defineProperty(window, 'chrome', {
+      value: {},
+      writable: true,
+      enumerable: true,
+      configurable: false
+    });
+  }
+  if (!window.chrome.runtime) {
+    window.chrome.runtime = {
+      OnInstalledReason: {
+        CHROME_UPDATE: 'chrome_update',
+        INSTALL: 'install',
+        SHARED_MODULE_UPDATE: 'shared_module_update',
+        UPDATE: 'update'
+      },
+      OnRestartRequiredReason: {
+        APP_UPDATE: 'app_update',
+        OS_UPDATE: 'os_update',
+        PERIODIC: 'periodic'
+      },
+      PlatformArch: {
+        ARM: 'arm',
+        ARM64: 'arm64',
+        MIPS: 'mips',
+        MIPS64: 'mips64',
+        X86_32: 'x86-32',
+        X86_64: 'x86-64'
+      },
+      PlatformOs: {
+        ANDROID: 'android',
+        CROS: 'cros',
+        LINUX: 'linux',
+        MAC: 'mac',
+        OPENBSD: 'openbsd',
+        WIN: 'win'
+      },
+      connect: () => {},
+      sendMessage: () => {}
+    };
+  }
+  if (!window.chrome.loadTimes) {
+    window.chrome.loadTimes = () => ({});
+  }
+  if (!window.chrome.csi) {
+    window.chrome.csi = () => ({});
+  }
+  if (!window.chrome.app) {
+    window.chrome.app = { isInstalled: false };
+  }
+
+  const spoofWebGL = (Ctx) => {
+    if (!Ctx || !Ctx.prototype || !Ctx.prototype.getParameter) return;
+    const origGetParameter = Ctx.prototype.getParameter;
+    Ctx.prototype.getParameter = function patchedGetParameter(parameter) {
+      if (parameter === 37445) {
+        return 'Google Inc. (NVIDIA)';
+      }
+      if (parameter === 37446) {
+        return 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)';
+      }
+      return origGetParameter.apply(this, arguments);
+    };
+  };
+
+  if (typeof WebGLRenderingContext !== 'undefined') {
+    spoofWebGL(WebGLRenderingContext);
+  }
+  if (typeof WebGL2RenderingContext !== 'undefined') {
+    spoofWebGL(WebGL2RenderingContext);
+  }
+}
 
 /**
  * Normalizes model parameter into regex matching pattern and clean name.
@@ -55,6 +156,158 @@ export class GeminiBrowserWorker {
     this.currentModel = null;
     this.currentThinkingLevel = null;
     this.chatUrls = new Map(); // chatId -> gemini conversation url
+    this.cursorPosition = { x: 240, y: 240 };
+  }
+
+  /**
+   * Executes a randomized micro-pause (default 500–1500ms) before UI actions.
+   */
+  async humanPause(minMs = config.humanPauseMinMs, maxMs = config.humanPauseMaxMs) {
+    if (!this.page || maxMs <= 0) {
+      return;
+    }
+    const ms = randomBetween(minMs, maxMs);
+    if (ms > 0) {
+      await this.page.waitForTimeout(ms);
+    }
+  }
+
+  /**
+   * Smoothly scrolls the viewport via mouse.wheel until the locator enters view.
+   * Never uses instant element.scrollIntoView().
+   */
+  async smoothWheelScrollTo(locator) {
+    let box = await locator.boundingBox().catch(() => null);
+    if (!box || !this.page) {
+      return box;
+    }
+
+    const vp =
+      this.page.viewportSize() ||
+      (await this.page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })).catch(() => null));
+    if (!vp) {
+      return box;
+    }
+
+    const margin = 16;
+    const isInView = (b) => b.y >= margin && b.y + b.height <= vp.height - margin;
+    if (isInView(box)) {
+      return box;
+    }
+
+    await this.page.mouse.move(vp.width / 2, vp.height / 2).catch(() => { });
+    this.cursorPosition = { x: vp.width / 2, y: vp.height / 2 };
+
+    for (let stepIdx = 0; stepIdx < 15; stepIdx++) {
+      const remaining = box.y + box.height / 2 - vp.height / 2;
+      if (Math.abs(remaining) < 20 && isInView(box)) {
+        break;
+      }
+      const magnitude = Math.min(220, Math.max(60, Math.abs(remaining) * 0.6));
+      const deltaY = Math.sign(remaining || 1) * magnitude;
+      await this.page.mouse.wheel(0, deltaY).catch(() => { });
+      await this.page.waitForTimeout(randomBetween(40, 110));
+
+      box = await locator.boundingBox().catch(() => null);
+      if (!box || isInView(box)) {
+        break;
+      }
+    }
+
+    return box;
+  }
+
+  /**
+   * Moves the virtual cursor smoothly along a Bezier trajectory (ghost-cursor)
+   * to the target locator, generating native mousemove events.
+   */
+  async humanMoveTo(locator) {
+    if (!this.page) {
+      return null;
+    }
+
+    const box = await this.smoothWheelScrollTo(locator);
+    if (!box || box.width <= 0 || box.height <= 0) {
+      return null;
+    }
+
+    const targetX = box.x + box.width * (0.2 + Math.random() * 0.6);
+    const targetY = box.y + box.height * (0.2 + Math.random() * 0.6);
+
+    const points = ghostCursorPath(this.cursorPosition, { x: targetX, y: targetY });
+    const maxSteps = 32;
+    const stride = points.length > maxSteps ? Math.ceil(points.length / maxSteps) : 1;
+
+    for (let i = 0; i < points.length; i += stride) {
+      const pt = points[i];
+      await this.page.mouse.move(pt.x, pt.y).catch(() => { });
+      await this.page.waitForTimeout(randomBetween(3, 10));
+    }
+
+    await this.page.mouse.move(targetX, targetY).catch(() => { });
+    this.cursorPosition = { x: targetX, y: targetY };
+    return this.cursorPosition;
+  }
+
+  /**
+   * Performs a humanized click: optional 500-1500ms micro-pause, smooth Bezier
+   * mouse movement, and native mouse down/up events (never locator.click()).
+   */
+  async humanClick(locator, { pause = true, pauseMin = config.humanPauseMinMs, pauseMax = config.humanPauseMaxMs } = {}) {
+    if (pause) {
+      await this.humanPause(pauseMin, pauseMax);
+    }
+
+    const target = await this.humanMoveTo(locator);
+    if (!target) {
+      return false;
+    }
+
+    await this.page.mouse.down();
+    await this.page.waitForTimeout(randomBetween(35, 95));
+    await this.page.mouse.up();
+    return true;
+  }
+
+  /**
+   * Types text into an input/composer with randomized 40-120ms per-keystroke
+   * delays for prompts under 500 characters (preserving newlines via Shift+Enter).
+   */
+  async humanType(locator, text) {
+    await this.humanClick(locator);
+
+    const existing = await locator
+      .inputValue()
+      .catch(async () => ((await locator.innerText().catch(() => '')) || '').trim());
+
+    if (existing) {
+      await locator.focus().catch(() => { });
+      await this.page.keyboard.press('ControlOrMeta+A');
+      await this.page.keyboard.press('Backspace');
+      await this.page.waitForTimeout(randomBetween(40, 100));
+    }
+
+    if (text.length >= 500) {
+      try {
+        await locator.fill(text);
+      } catch {
+        await locator.focus();
+        await this.page.keyboard.insertText(text);
+      }
+      return;
+    }
+
+    const lines = text.split(/\r?\n/);
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      for (const ch of lines[lineIdx]) {
+        const keyDelay = randomBetween(config.typingDelayMinMs, config.typingDelayMaxMs);
+        await locator.type(ch, { delay: keyDelay });
+      }
+      if (lineIdx < lines.length - 1) {
+        await this.page.keyboard.press('Shift+Enter');
+        await this.page.waitForTimeout(randomBetween(config.typingDelayMinMs, config.typingDelayMaxMs));
+      }
+    }
   }
 
   /**
@@ -74,20 +327,24 @@ export class GeminiBrowserWorker {
       );
     }
 
-    console.info(`[BrowserWorker] Launching Chromium with low-RAM flags (headless: ${config.headless})...`);
+    console.info(
+      `[BrowserWorker] Launching ${config.browserChannel} (headless: ${config.headless}, locale: ${config.locale}, timezone: ${config.timezoneId})...`
+    );
 
-    // 2. Launch Chromium with memory optimizations
-    this.browser = await chromium.launch({
-      headless: config.headless,
-      args: config.chromiumArgs
-    });
+    // 2. Launch original Google Chrome via Patchright with low-RAM args
+    this.browser = await chromium.launch(config.browserLaunchOptions);
 
-    // 3. Create browser context with loaded storageState if available
+    // 3. Create browser context with consistent device/geo parameters (no manual setExtraHTTPHeaders)
     const contextOptions = {
       viewport: { width: 1280, height: 800 },
-      userAgent:
-        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+      userAgent: config.userAgent,
+      locale: config.locale,
+      timezoneId: config.timezoneId
     };
+
+    if (config.proxy) {
+      contextOptions.proxy = config.proxy;
+    }
 
     if (fs.existsSync(config.authStatePath)) {
       try {
@@ -103,8 +360,12 @@ export class GeminiBrowserWorker {
       console.warn(`[BrowserWorker] Could not grant clipboard permissions: ${err.message}`);
     });
 
-    // 4. Create single persistent page
+    // Apply anti-detect patches before creating the first page
+    await this.context.addInitScript(applyAntiDetectPatches);
+
+    // 4. Create single persistent page and keep foreground focus active
     this.page = await this.context.newPage();
+    await this.page.bringToFront().catch(() => { });
 
     // 5. Memory optimization: block heavy resources (images, fonts, media, telemetry)
     await this.page.route('**/*', (route) => {
@@ -131,6 +392,7 @@ export class GeminiBrowserWorker {
       console.error('[BrowserWorker] Page crashed! Re-initializing page...');
       try {
         this.page = await this.context.newPage();
+        await this.page.bringToFront().catch(() => { });
         await this.navigateToGemini();
       } catch (err) {
         console.error('[BrowserWorker] Recovery failed:', err.message);
@@ -226,7 +488,7 @@ export class GeminiBrowserWorker {
       for (const selector of newChatSelectors) {
         const btn = this.page.locator(selector).first();
         if (await btn.isVisible().catch(() => false)) {
-          await btn.click().catch(() => { });
+          await this.humanClick(btn).catch(() => { });
           clicked = true;
           break;
         }
@@ -284,7 +546,7 @@ export class GeminiBrowserWorker {
     const dismissBtn = this.page.locator(dismissSelectors.join(', ')).first();
     if (await dismissBtn.isVisible().catch(() => false)) {
       console.info('[BrowserWorker] Dismissing promo/location modal dialog...');
-      await dismissBtn.click().catch(() => { });
+      await this.humanClick(dismissBtn).catch(() => { });
       await this.page.waitForTimeout(300);
     }
   }
@@ -349,7 +611,7 @@ export class GeminiBrowserWorker {
       const isExpanded = await btn.getAttribute('aria-expanded').catch(() => null);
       if (isExpanded !== 'true') {
         console.info('[BrowserWorker] Opening model selector menu...');
-        await btn.click({ force: true }).catch(() => { });
+        await this.humanClick(btn).catch(() => { });
         await this.page.waitForTimeout(400);
       }
     };
@@ -365,7 +627,7 @@ export class GeminiBrowserWorker {
       if (await modelOption.count() > 0) {
         const isChecked = await modelOption.getAttribute('aria-checked').catch(() => null);
         if (isChecked !== 'true') {
-          await modelOption.click().catch(() => { });
+          await this.humanClick(modelOption).catch(() => { });
           await this.page.waitForTimeout(500);
         }
       } else {
@@ -389,7 +651,7 @@ export class GeminiBrowserWorker {
         .first();
 
       if (await thinkingHeader.isVisible().catch(() => false)) {
-        await thinkingHeader.hover().catch(() => { });
+        await this.humanMoveTo(thinkingHeader).catch(() => { });
         await this.page.waitForTimeout(250);
 
         const testVisible = await this.page
@@ -400,7 +662,7 @@ export class GeminiBrowserWorker {
           .catch(() => false);
 
         if (!testVisible) {
-          await thinkingHeader.click().catch(() => { });
+          await this.humanClick(thinkingHeader).catch(() => { });
           await this.page.waitForTimeout(250);
         }
       }
@@ -410,7 +672,7 @@ export class GeminiBrowserWorker {
         const isChecked = await thinkingOption.getAttribute('aria-checked').catch(() => null);
         if (isChecked !== 'true') {
           console.info(`[BrowserWorker] Selecting thinking level "${thinkingLevel}"...`);
-          await thinkingOption.click().catch(() => { });
+          await this.humanClick(thinkingOption).catch(() => { });
           await this.page.waitForTimeout(400);
         }
       } else {
@@ -469,7 +731,7 @@ export class GeminiBrowserWorker {
       ];
       const closeBtn = this.page.locator(closeButtons.join(', ')).first();
       if (await closeBtn.isVisible().catch(() => false)) {
-        await closeBtn.click({ timeout: 500 }).catch(() => { });
+        await this.humanClick(closeBtn, { pause: false }).catch(() => { });
       }
       await this.page.keyboard.press('Escape').catch(() => { });
       await this.page.waitForTimeout(150);
@@ -515,7 +777,7 @@ export class GeminiBrowserWorker {
       if (!attachmentBtn) {
         throw new GithubImportError('Attachment (+) button not found in Gemini UI');
       }
-      await attachmentBtn.click();
+      await this.humanClick(attachmentBtn);
 
       // 2. Select "GitHub" / "Add repository" from the opened menu
       const githubOption = await this.waitForFirstVisible(
@@ -534,7 +796,7 @@ export class GeminiBrowserWorker {
       if (!githubOption) {
         throw new GithubImportError('GitHub integration option not found in attachment menu');
       }
-      await githubOption.click();
+      await this.humanClick(githubOption);
 
       // 3. Wait for import dialog and URL input field
       const dialogLocator = this.page.locator('[role="dialog"], mat-dialog-container, dialog').last();
@@ -557,7 +819,7 @@ export class GeminiBrowserWorker {
       }
 
       const hadDialog = await dialogLocator.isVisible().catch(() => false);
-      await repoInput.fill(repoUrl);
+      await this.humanType(repoInput, repoUrl);
       await this.page.waitForTimeout(100);
 
       // 4. Submit import dialog via Add/Import button or Enter
@@ -587,7 +849,7 @@ export class GeminiBrowserWorker {
           disabled = await confirmBtn.isDisabled().catch(() => false);
         }
         if (!disabled) {
-          await confirmBtn.click();
+          await this.humanClick(confirmBtn);
         } else {
           await repoInput.press('Enter');
         }
@@ -754,6 +1016,8 @@ export class GeminiBrowserWorker {
       await this.init();
     }
 
+    await this.page.bringToFront().catch(() => { });
+
     await this.handleAction(action, chatId);
 
     // Verify and apply requested model and thinking level before attaching files or entering prompt
@@ -794,19 +1058,8 @@ export class GeminiBrowserWorker {
       inputElement = fallback;
     }
 
-    // Focus input and safely insert text without triggering Enter on newlines
-    await inputElement.click();
-    try {
-      await inputElement.fill(prompt);
-    } catch {
-      await inputElement.focus();
-      await this.page.keyboard.press('ControlOrMeta+A');
-      await this.page.keyboard.press('Backspace');
-      await this.page.keyboard.insertText(prompt);
-    }
-
-    // Small delay before submission to ensure DOM updates
-    await this.page.waitForTimeout(200);
+    // Focus input and type with humanized keystroke delays (preserving newlines via Shift+Enter)
+    await this.humanType(inputElement, prompt);
 
     // Locate Send button
     const sendButtonSelectors = [
@@ -826,7 +1079,7 @@ export class GeminiBrowserWorker {
         // Check if button is enabled
         const isDisabled = await btn.isDisabled().catch(() => false);
         if (!isDisabled) {
-          await btn.click().catch(() => { });
+          await this.humanClick(btn).catch(() => { });
           sent = true;
           break;
         }
@@ -834,7 +1087,8 @@ export class GeminiBrowserWorker {
     }
 
     if (!sent) {
-      // Fallback: press Enter to submit
+      // Fallback: micro-pause then press Enter to submit
+      await this.humanPause();
       await this.page.keyboard.press('Enter');
     }
 
@@ -869,19 +1123,12 @@ export class GeminiBrowserWorker {
     }
 
     // 2. Strict condition: completion is determined by disappearance of "Stop generating" button
+    // Note: Playwright's 'hidden' state resolves both when detached from DOM and when visually hidden.
     if (stopButtonAppeared) {
-      try {
-        await stopButton.waitFor({
-          state: 'detached',
-          timeout: config.generationTimeoutMs
-        });
-      } catch {
-        // Also check hidden state if detached didn't trigger
-        await stopButton.waitFor({
-          state: 'hidden',
-          timeout: 10000
-        });
-      }
+      await stopButton.waitFor({
+        state: 'hidden',
+        timeout: config.generationTimeoutMs
+      });
       console.info('[BrowserWorker] Generation completed ("Stop generating" button disappeared).');
     }
 
@@ -914,7 +1161,7 @@ export class GeminiBrowserWorker {
 
     if (!isVisible) {
       // Some UIs reveal the copy button only on hover
-      await blockLocator.hover({ timeout: 500 }).catch(() => { });
+      await this.humanMoveTo(blockLocator).catch(() => { });
       isVisible = await copyBtn.isVisible().catch(() => false);
     }
 
@@ -963,7 +1210,7 @@ export class GeminiBrowserWorker {
       previousClipboard = prep.prev;
       sentinelWritten = true;
 
-      await copyBtn.click({ timeout: 1000 });
+      await this.humanClick(copyBtn, { pause: false });
 
       for (let attempt = 0; attempt < 8; attempt++) {
         await this.page.waitForTimeout(50);

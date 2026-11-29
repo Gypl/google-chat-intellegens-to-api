@@ -10,7 +10,14 @@ services:
     environment:
       - PORT=3000
       - HOST=0.0.0.0
-      - HEADLESS=true
+      - HEADLESS=false
+      - BROWSER_CHANNEL=chrome
+      - BROWSER_LOCALE=${BROWSER_LOCALE:-en-US}
+      - BROWSER_TIMEZONE=${BROWSER_TIMEZONE:-America/New_York}
+      - PROXY_SERVER=${PROXY_SERVER:-}
+      - PROXY_USERNAME=${PROXY_USERNAME:-}
+      - PROXY_PASSWORD=${PROXY_PASSWORD:-}
+      - PROXY_COUNTRY=${PROXY_COUNTRY:-}
       - AUTH_STATE_PATH=/app/auth_state.json
       - API_KEY=${API_KEY:-}
       - MAX_QUEUE_SIZE=50

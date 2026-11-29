@@ -8,7 +8,8 @@
 
 ## 🌟 Ключевые особенности
 
-* **Singleton Browser Worker:** Один процесс Chromium с одной вкладкой для исключения утечек памяти и накладных расходов на открытие/закрытие браузера.
+* **Singleton Browser Worker:** Один постоянно живущий процесс Google Chrome (`patchright`, `channel: "chrome"`, headed-режим под `xvfb-run` в Docker) с одной вкладкой для валидных TLS/JA3-отпечатков и активного фокуса (`document.hasFocus() === true`).
+* **Anti-Detect и эмуляция поведения человека:** Кривые Безье для движений мыши (`ghost-cursor`), плавная прокрутка через `mouse.wheel()`, посимвольный ввод (`40–120 мс`), микро-паузы (`500–1500 мс`), динамическая пауза «чтения» в очереди (`2000 + words*250 + 0..3000 мс`), синхронизация `locale`/`timezoneId` с прокси, скрытие `navigator.webdriver`, нормализация `window.chrome` и WebGL-параметров.
 * **Экстремальная оптимизация памяти:** Блокировка загрузки тяжелых ресурсов через `page.route()` (шрифты, изображения, медиа, телеметрия). Потребление ОЗУ в контейнере жестко ограничено **1.5 ГБ** (типично ~300-600 МБ).
 * **Строгая FIFO-очередь (concurrency: 1):** Запросы выполняются строго по очереди.
 * **Динамический выбор модели и Thinking Level:** Поддержка выбора ИИ-модели (`model`, дефолт: `gemini-4-neon` / "Neon") и уровня размышлений (`thinking_level`, дефолт: `high` / "High" с поддержкой `minimal`, `low`, `medium`, `high`, `xhigh`).
@@ -141,7 +142,7 @@ docker compose logs -f
 Вы увидите сообщение об успешном старте Chromium и запуске API:
 
 ```
-[BrowserWorker] Launching Chromium with low-RAM flags (headless: true)...
+[BrowserWorker] Launching chrome (headless: false, locale: en-US, timezone: America/New_York)...
 [BrowserWorker] Navigating to https://gemini.google.com/app...
 [BrowserWorker] Browser worker successfully initialized and ready.
 [Server] Gemini Web-to-API wrapper is listening on http://0.0.0.0:3000
